@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#0f172a"/>
+  <rect x="64" y="64" width="384" height="384" rx="56" fill="#1e293b"/>
+  <!-- Minimalist geometric balance / ledger emblem for Mizan ERP -->
+  <rect x="128" y="348" width="256" height="24" rx="12" fill="#3b82f6"/>
+  <rect x="244" y="148" width="24" height="206" rx="12" fill="#ffffff"/>
+  <rect x="136" y="182" width="240" height="20" rx="10" fill="#ffffff"/>
+  <circle cx="256" cy="146" r="20" fill="#3b82f6"/>
+  <path d="M164 202 L128 286 L200 286 Z" fill="#60a5fa" opacity="0.9"/>
+  <path d="M348 202 L312 286 L384 286 Z" fill="#60a5fa" opacity="0.9"/>
+</svg>

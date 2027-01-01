@@ -1,0 +1,12 @@
+node_modules
+dist
+dist-server
+electron/dist
+release
+data
+.git
+.aistudio
+.env
+.env.*
+!.env.example
+*.log

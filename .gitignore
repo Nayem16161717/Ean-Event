@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+dist-server/
+electron/dist/
+release/
+data/
+.aistudio/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+

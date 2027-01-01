@@ -1,0 +1,27 @@
+appId: com.mizan.erp.desktop
+productName: Mizan ERP
+asar: false
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/dist/**/*
+  - package.json
+  - node_modules/**/*
+  - "!node_modules/.cache"
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: Mizan-ERP-Setup-${version}-x64.exe
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Mizan ERP
+  deleteAppDataOnUninstall: false

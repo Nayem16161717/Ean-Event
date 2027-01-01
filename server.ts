@@ -1,0 +1,137 @@
+import 'dotenv/config';
+import path from 'node:path';
+import fs from 'node:fs';
+import express from 'express';
+import { getDb, getLocalDeviceInfo } from './server/db.ts';
+import { adminRouter } from './server/routes/admin.ts';
+import { erpRouter } from './server/routes/erp.ts';
+import { p2pRouter } from './server/routes/p2p.ts';
+import { initializeP2PNode } from './server/p2p.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+async function startServer() {
+  // Initialize SQLite database & local device identity cleanly at startup
+  getDb();
+  const device = getLocalDeviceInfo();
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(
+    express.json({
+      limit: '25mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+
+  // Basic security headers (compatible with AI Studio iframe embedding)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Health endpoint
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', device_id: device.deviceId });
+  });
+
+  // Mount ERP, Admin & Decentralized P2P Mesh APIs
+  app.use('/api', adminRouter);
+  app.use('/api', erpRouter);
+  app.use('/api', p2pRouter);
+
+  // Unknown API routes -> 404 JSON
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  if (!isProd) {
+    // Provide a WebSocket-free @vite/client shim in Express middlewareMode because
+    // Vite 8 still injects the HMR client on port 24678 even when hmr/ws are false.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (!url) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return url + sep + queryToInject;
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.env.ERP_DIST_DIR || path.join(process.cwd(), 'dist'));
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      console.error('[ERP] Missing static dist directory:', distDir);
+    }
+  }
+
+  // Global error handler
+  app.use(
+    (
+      err: Error & { status?: number },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      console.error('[ERP Server Error]', err.message);
+      res.status(err.status || 500).json({ error: err.message || 'Internal server error.' });
+    }
+  );
+
+  app.listen(PORT, '0.0.0.0', () => {
+    initializeP2PNode(PORT);
+    console.log(`Mizan ERP listening on http://localhost:${PORT} (Device: ${device.deviceId})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Mizan ERP server:', err);
+  process.exit(1);
+});

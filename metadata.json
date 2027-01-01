@@ -1,0 +1,6 @@
+{
+  "name": "Mizan ERP",
+  "description": "Offline-first Windows desktop and web ERP for company store, inventory, procurement, goods receiving, accounts, payments, RBAC, and cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

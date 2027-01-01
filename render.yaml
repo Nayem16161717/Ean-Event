@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ean-event
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ERP_DATA_DIR
+        value: /app/data
