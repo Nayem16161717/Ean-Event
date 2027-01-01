@@ -47,6 +47,53 @@ import {
 
 export const adminRouter = Router();
 
+// --- In-memory sliding-window rate limiter (protects public login/setup/reset routes) ---
+const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: import('express').Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket.remoteAddress || 'unknown';
+}
+
+function consumeRateLimit(key: string, maxAttempts: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (rateLimitBuckets.size > 5000) {
+    for (const [k, v] of rateLimitBuckets.entries()) {
+      if (v.resetAt <= now) rateLimitBuckets.delete(k);
+    }
+  }
+  const existing = rateLimitBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (existing.count >= maxAttempts) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) };
+  }
+  existing.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function clearRateLimit(key: string) {
+  rateLimitBuckets.delete(key);
+}
+
+function matchesExpectedMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (buf.length < 12) return false;
+  switch (mimeType) {
+    case 'image/png':
+      return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    case 'image/jpeg':
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case 'image/webp':
+      return buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    case 'application/pdf':
+      return buf.subarray(0, 5).toString('ascii') === '%PDF-';
+    default:
+      return false;
+  }
+}
+
 const roleKeySchema = z.enum([
   'super_admin',
   'manager',
@@ -74,6 +121,11 @@ adminRouter.get('/auth/status', (_req, res) => {
 });
 
 adminRouter.post('/auth/bootstrap', (req, res) => {
+  const rl = consumeRateLimit(`bootstrap:${getClientIp(req)}`, 10, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: `Too many setup attempts. Try again in ${rl.retryAfterSec}s.` });
+  }
   const schema = z.object({
     full_name: z.string().trim().min(2).max(120),
     username: z.string().trim().min(3).max(120).regex(/^[a-zA-Z0-9._@-]+$/),
@@ -187,6 +239,19 @@ adminRouter.post('/auth/login', (req, res) => {
 
   const db = getDb();
   const ident = parsed.data.identifier.toLowerCase();
+  const ip = getClientIp(req);
+  const ipLimit = consumeRateLimit(`login-ip:${ip}`, 30, 15 * 60 * 1000);
+  if (!ipLimit.allowed) {
+    res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
+    return res.status(429).json({ error: `Too many sign-in attempts from this network. Try again in ${ipLimit.retryAfterSec}s.` });
+  }
+  const acctLimitKey = `login-acct:${ip}:${ident}`;
+  const acctLimit = consumeRateLimit(acctLimitKey, 10, 15 * 60 * 1000);
+  if (!acctLimit.allowed) {
+    res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+    return res.status(429).json({ error: `Too many failed attempts for this account. Try again in ${acctLimit.retryAfterSec}s.` });
+  }
+
   const user = db
     .prepare(
       `SELECT u.*, d.name AS department_name
@@ -215,6 +280,8 @@ adminRouter.post('/auth/login', (req, res) => {
   if (user.status !== 'active') {
     return res.status(403).json({ error: 'This account is suspended. Contact your administrator.' });
   }
+
+  clearRateLimit(acctLimitKey);
 
   try {
     const session = createSession(user.id);
@@ -1263,6 +1330,11 @@ adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
   if (req.user!.role !== 'super_admin') {
     return res.status(403).json({ error: 'Only Super Admin can reset company data for a fresh start.' });
   }
+  const rl = consumeRateLimit(`fresh-start:${req.user!.id}:${getClientIp(req)}`, 5, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: `Too many reset attempts. Try again in ${rl.retryAfterSec}s.` });
+  }
   const schema = z.object({
     password: z.string().min(1),
     confirmation: z.literal('RESET'),
@@ -1499,6 +1571,9 @@ adminRouter.post('/uploads', authenticate, (req, res) => {
   const fullPath = resolveSafeSubpath(UPLOADS_DIR, storedName);
   if (!fullPath) return res.status(400).json({ error: 'Invalid filename.' });
   const buf = Buffer.from(parsed.data.content_base64, 'base64');
+  if (!matchesExpectedMagicBytes(buf, parsed.data.mime_type)) {
+    return res.status(400).json({ error: 'Uploaded file contents do not match the declared image or PDF format.' });
+  }
   fs.writeFileSync(fullPath, buf);
   res.status(201).json({
     filename: path.basename(parsed.data.filename),
@@ -1507,10 +1582,16 @@ adminRouter.post('/uploads', authenticate, (req, res) => {
 });
 
 adminRouter.get('/uploads/:filename', (req, res) => {
-  const resolved = resolveSafeSubpath(UPLOADS_DIR, req.params.filename);
+  const safeName = path.basename(req.params.filename);
+  if (!/^[a-f0-9]{24}\.(png|jpg|webp|pdf)$/.test(safeName)) {
+    return res.status(404).json({ error: 'File not found.' });
+  }
+  const resolved = resolveSafeSubpath(UPLOADS_DIR, safeName);
   if (!resolved || !fs.existsSync(resolved)) {
     return res.status(404).json({ error: 'File not found.' });
   }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', 'sandbox');
   res.sendFile(resolved);
 });
 
