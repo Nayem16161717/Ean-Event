@@ -13,8 +13,10 @@ import {
   Globe,
   Copy,
   Trash2,
+  Upload,
+  Cloud,
 } from 'lucide-react';
-import { api, downloadProtectedFile } from '../lib/api';
+import { api, downloadProtectedFile, uploadBackupArchive } from '../lib/api';
 import { formatBytes, formatDateTime, t } from '../lib/i18n';
 import { PERMISSIONS, ROLE_LABELS, type RoleKey } from '../shared/permissions';
 import type {
@@ -648,18 +650,66 @@ export function BackupView({
   const [wipeSuperAdmin, setWipeSuperAdmin] = useState(false);
   const [resetSettings, setResetSettings] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [uploadingRestore, setUploadingRestore] = useState(false);
+  const [cloudSnap, setCloudSnap] = useState<{
+    configured: boolean;
+    last_push_at: string | null;
+    last_restore_at: string | null;
+    last_error: string | null;
+    pushing: boolean;
+  } | null>(null);
+  const [pushingCloud, setPushingCloud] = useState(false);
 
   const onlineUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
   const load = useCallback(async () => {
     try {
-      const res = await api<{ backups: BackupRecord[]; pending_unsynced_count: number }>('/backups');
-      setBackups(res.backups);
-      setPendingCount(res.pending_unsynced_count);
+      const [bRes, cRes] = await Promise.all([
+        api<{ backups: BackupRecord[]; pending_unsynced_count: number }>('/backups'),
+        api<{
+          configured: boolean;
+          last_push_at: string | null;
+          last_restore_at: string | null;
+          last_error: string | null;
+          pushing: boolean;
+        }>('/backups/cloud-snapshot/status').catch(() => null),
+      ]);
+      setBackups(bRes.backups);
+      setPendingCount(bRes.pending_unsynced_count);
+      if (cRes) setCloudSnap(cRes);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load backups.');
     }
   }, []);
+
+  async function handlePushCloudNow() {
+    setPushingCloud(true);
+    try {
+      const res = await api<{ ok: boolean; message: string; status: typeof cloudSnap }>(
+        '/backups/cloud-snapshot/push',
+        { method: 'POST' }
+      );
+      if (res.status) setCloudSnap(res.status);
+      notify('success', res.message);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Cloud save failed.');
+    } finally {
+      setPushingCloud(false);
+    }
+  }
+
+  async function handleUploadRestore(file: File) {
+    setUploadingRestore(true);
+    try {
+      const res = await uploadBackupArchive(file);
+      notify('success', res.message);
+      load();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Upload restore failed.');
+    } finally {
+      setUploadingRestore(false);
+    }
+  }
 
   useEffect(() => {
     load();
@@ -796,17 +846,69 @@ export function BackupView({
         </Button>
       </Surface>
 
-      {/* Complete Data Export & Fresh Start Controls */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      {/* Auto Cloud Persistence Across Redeploys & Feature Updates */}
+      <Surface className={`p-5 flex flex-wrap items-center justify-between gap-4 border-l-4 ${cloudSnap?.configured ? 'border-l-blue-600' : 'border-l-amber-500'}`}>
+        <div className="flex items-start gap-3">
+          <div className={`p-2 rounded shrink-0 ${cloudSnap?.configured ? 'bg-blue-50 text-blue-700' : 'bg-amber-50 text-amber-700'}`}>
+            <Cloud className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              {cloudSnap?.configured
+                ? 'Auto Cloud Persistence: Connected (Zero Data Loss on Updates)'
+                : 'Auto Cloud Persistence: Not Configured Yet'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
+              {cloudSnap?.configured
+                ? `Every change is automatically saved to private cloud storage and restored automatically after every software update or redeploy. Last saved: ${cloudSnap.last_push_at ? formatDateTime(cloudSnap.last_push_at) : 'Waiting for first save'}.`
+                : 'To keep ALL old data (Admin, Users, Products, POs, Payments, Stock) automatically across every Render update on the free plan, add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Render Environment Variables (free at supabase.com).'}
+            </p>
+            {cloudSnap?.last_error && (
+              <p className="text-xs text-rose-600 mt-1">Last notice: {cloudSnap.last_error}</p>
+            )}
+          </div>
+        </div>
+        {cloudSnap?.configured && (
+          <Button variant="secondary" size="sm" onClick={handlePushCloudNow} disabled={pushingCloud}>
+            <Cloud className="w-4 h-4" />
+            <span>{pushingCloud ? 'Saving…' : 'Save to Cloud Now'}</span>
+          </Button>
+        )}
+      </Surface>
+
+      {/* Complete Data Export, Upload Restore & Fresh Start Controls */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <Surface className="p-5 space-y-3">
           <h3 className="text-sm font-semibold text-slate-900">Download Complete Company Data (.zip)</h3>
           <p className="text-xs text-slate-500">
-            Exports 100% of company records in one downloadable archive: structured JSON (no password hashes), a multi-sheet Excel workbook (<code>.xlsx</code>), an atomic SQLite snapshot (<code>.sqlite</code>), and all uploaded attachments (<code>uploads/</code>).
+            Exports 100% of company records in one downloadable archive: JSON, multi-sheet Excel (<code>.xlsx</code>), SQLite snapshot (<code>.sqlite</code>), and all uploaded attachments (<code>uploads/</code>).
           </p>
           <Button variant="primary" size="sm" onClick={downloadCompleteArchive} disabled={downloadingArchive}>
             <Download className="w-4 h-4" />
             <span>{downloadingArchive ? 'Preparing Archive…' : 'Download Complete Data (.zip)'}</span>
           </Button>
+        </Surface>
+
+        <Surface className="p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-slate-900">Upload &amp; Restore Backup (.zip / .sqlite)</h3>
+          <p className="text-xs text-slate-500">
+            Bring back 100% of old data (Admin, Users, Products, Stock, Settings, and attachments) from a saved archive after any update or move to a new server.
+          </p>
+          <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
+            <Upload className="w-4 h-4" />
+            <span>{uploadingRestore ? 'Restoring…' : 'Choose .zip or .sqlite'}</span>
+            <input
+              type="file"
+              accept=".zip,.sqlite,.db"
+              className="hidden"
+              disabled={uploadingRestore}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) handleUploadRestore(f);
+              }}
+            />
+          </label>
         </Surface>
 
         {isSuperAdmin && (

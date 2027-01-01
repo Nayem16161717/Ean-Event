@@ -1,15 +1,24 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { Router } from 'express';
 import { z } from 'zod';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { emitUiEvent } from '../p2p.ts';
 import {
+  getCloudSnapshotStatus,
+  isValidSqliteBuffer,
+  pushSnapshotToCloud,
+} from '../cloudSnapshot.ts';
+import {
   BACKUPS_DIR,
+  DB_PATH,
   UPLOADS_DIR,
   backupDatabase,
+  closeDb,
   enqueueSyncEvent,
   getDb,
   getLocalDeviceInfo,
@@ -1187,6 +1196,191 @@ adminRouter.post('/backups/restore', authenticate, requirePermission('backup.man
     res.json({ ok: true, message: 'Database restored successfully. Please sign in again if sessions changed.' });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed.' });
+  }
+});
+
+// --- Automatic Cloud Snapshot Persistence Status & Manual Push ---
+adminRouter.get('/backups/cloud-snapshot/status', authenticate, requirePermission('backup.manage'), (_req, res) => {
+  res.json(getCloudSnapshotStatus());
+});
+
+adminRouter.post('/backups/cloud-snapshot/push', authenticate, requirePermission('backup.manage'), async (_req, res) => {
+  const result = await pushSnapshotToCloud();
+  if (!result.ok) {
+    return res.status(400).json({ ok: false, error: result.message, status: getCloudSnapshotStatus() });
+  }
+  res.json({ ok: true, message: result.message, status: getCloudSnapshotStatus() });
+});
+
+// --- Upload & Restore Full Backup (.zip or .sqlite) ---
+// Allowed either when authenticated with backup.manage, OR once during fresh setup when zero users exist.
+adminRouter.post('/backups/upload-restore', async (req, res) => {
+  const ip = getClientIp(req);
+  const rl = consumeRateLimit(`upload-restore:${ip}`, 5, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: `Too many restore attempts. Try again in ${rl.retryAfterSec}s.` });
+  }
+
+  const db = getDb();
+  const userCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number }).cnt;
+  const isFreshSetup = userCount === 0;
+
+  let actorName = 'First-Time Restore';
+  if (!isFreshSetup) {
+    // Enforce authentication + backup.manage permission when live users already exist
+    await new Promise<void>((resolve, reject) => {
+      const done = () => {
+        res.off('finish', done);
+        res.off('close', done);
+        resolve();
+      };
+      res.once('finish', done);
+      res.once('close', done);
+      authenticate(req, res, (err?: unknown) => {
+        res.off('finish', done);
+        res.off('close', done);
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    if (res.headersSent) return;
+    if (!req.user || (req.user.role !== 'super_admin' && !req.user.permissions.includes('backup.manage'))) {
+      return res.status(403).json({ error: 'Only Super Admin or backup managers can restore backups.' });
+    }
+    actorName = req.user.full_name;
+  } else {
+    const passcode = typeof req.body?.bootstrap_passcode === 'string' ? req.body.bootstrap_passcode : undefined;
+    if (!verifyBootstrapPasscode(passcode)) {
+      return res.status(403).json({ error: 'Invalid bootstrap passcode.' });
+    }
+  }
+
+  const schema = z.object({
+    filename: z.string().trim().min(1).max(200),
+    content_base64: z.string().min(64).max(32_000_000),
+    bootstrap_passcode: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please select a valid .zip or .sqlite backup file (max 22 MB).' });
+  }
+
+  let tmpSqlite: string | null = null;
+  try {
+    const lowerName = parsed.data.filename.toLowerCase();
+    const rawBuf = Buffer.from(parsed.data.content_base64, 'base64');
+    let sqliteBuf: Buffer | null = null;
+    const restoredUploads: Array<{ name: string; data: Buffer }> = [];
+
+    if (lowerName.endsWith('.zip')) {
+      const zip = await JSZip.loadAsync(rawBuf);
+      const dbEntry =
+        zip.file('ean_event_database.sqlite') ||
+        zip.file('mizan_erp_database.sqlite') ||
+        Object.values(zip.files).find((f) => !f.dir && f.name.toLowerCase().endsWith('.sqlite'));
+      if (!dbEntry) {
+        return res.status(400).json({ error: 'No .sqlite database file was found inside the uploaded .zip archive.' });
+      }
+      sqliteBuf = await dbEntry.async('nodebuffer');
+
+      // Safely gather valid attachment uploads (strict filename regex prevents zip-slip)
+      for (const [entryPath, entry] of Object.entries(zip.files)) {
+        if (entry.dir) continue;
+        if (!entryPath.startsWith('uploads/')) continue;
+        const safeName = path.basename(entryPath);
+        if (!/^[a-f0-9]{24}\.(png|jpg|webp|pdf)$/.test(safeName)) continue;
+        restoredUploads.push({ name: safeName, data: await entry.async('nodebuffer') });
+      }
+    } else if (lowerName.endsWith('.sqlite') || lowerName.endsWith('.db')) {
+      sqliteBuf = rawBuf;
+    } else {
+      return res.status(400).json({ error: 'Only .zip (Complete Data Archive) or .sqlite backup files are supported.' });
+    }
+
+    if (!sqliteBuf || !isValidSqliteBuffer(sqliteBuf)) {
+      return res.status(400).json({ error: 'The uploaded file is not a valid SQLite database backup.' });
+    }
+
+    // Write to temp file and verify schema before swapping live DB
+    tmpSqlite = path.join(os.tmpdir(), `ean_upload_restore_${Date.now()}.sqlite`);
+    fs.writeFileSync(tmpSqlite, sqliteBuf);
+
+    let restoredUserCount = 0;
+    let testDb: DatabaseSync | null = null;
+    try {
+      testDb = new DatabaseSync(tmpSqlite, { readOnly: true });
+      const tbl = testDb
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'`)
+        .get() as { name: string } | undefined;
+      if (!tbl) {
+        return res.status(400).json({ error: 'This SQLite file does not contain EAN Event user/ERP tables.' });
+      }
+      restoredUserCount = (testDb.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number }).cnt;
+    } finally {
+      testDb?.close();
+    }
+
+    if (!isFreshSetup) {
+      backupDatabase('pre_restore', actorName, `Auto safety backup before uploading ${path.basename(parsed.data.filename)}`);
+    }
+
+    closeDb();
+    for (const suffix of ['-wal', '-shm']) {
+      const side = DB_PATH + suffix;
+      if (fs.existsSync(side)) fs.unlinkSync(side);
+    }
+    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    fs.copyFileSync(tmpSqlite, DB_PATH);
+
+    // Restore attachments safely
+    if (restoredUploads.length > 0) {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      for (const up of restoredUploads) {
+        const dest = resolveSafeSubpath(UPLOADS_DIR, up.name);
+        if (dest) fs.writeFileSync(dest, up.data);
+      }
+    }
+
+    // Re-open live DB & automatically run non-destructive schema migrations for any new features
+    const restoredDb = getDb();
+    if (!isFreshSetup && req.user) {
+      writeAuditLog(restoredDb, {
+        userId: req.user.id,
+        userName: actorName,
+        userRole: req.user.role,
+        deviceId: req.user.device_id,
+        action: 'BACKUP_UPLOAD_RESTORED',
+        module: 'Backup',
+        recordId: path.basename(parsed.data.filename),
+        newValue: { restored_users: restoredUserCount, restored_uploads: restoredUploads.length },
+      });
+    }
+
+    emitUiEvent('ledger:updated', {
+      tx_id: 'upload-restore',
+      entity_type: 'system',
+      operation: 'restore',
+      remote: false,
+      at: nowIso(),
+    });
+
+    res.json({
+      ok: true,
+      restored_users: restoredUserCount,
+      restored_uploads: restoredUploads.length,
+      message: `Backup restored cleanly (${restoredUserCount} user(s) and ${restoredUploads.length} attachment(s)). Please sign in with your previous Admin account.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Backup upload restore failed.' });
+  } finally {
+    if (tmpSqlite && fs.existsSync(tmpSqlite)) {
+      try {
+        fs.unlinkSync(tmpSqlite);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
   }
 });
 

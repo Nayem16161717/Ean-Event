@@ -11,3 +11,14 @@ services:
         value: production
       - key: ERP_DATA_DIR
         value: /app/data
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ERP_ADMIN_BOOTSTRAP_PASSCODE
+        sync: false
+    # Optional (Render paid Starter plan): uncomment to mount a permanent local disk instead of Supabase Storage
+    # disk:
+    #   name: ean-event-data
+    #   mountPath: /app/data
+    #   sizeGB: 1

@@ -7,6 +7,12 @@ import { adminRouter } from './server/routes/admin.ts';
 import { erpRouter } from './server/routes/erp.ts';
 import { p2pRouter } from './server/routes/p2p.ts';
 import { initializeP2PNode } from './server/p2p.ts';
+import {
+  isCloudSnapshotConfigured,
+  pushSnapshotToCloud,
+  restoreSnapshotFromCloudIfEmpty,
+  scheduleCloudSnapshotPush,
+} from './server/cloudSnapshot.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -14,6 +20,8 @@ const isProd = process.env.NODE_ENV === 'production';
 async function startServer() {
   // Initialize SQLite database & local device identity cleanly at startup
   getDb();
+  // On fresh ephemeral containers (e.g. Render redeploy), auto-restore prior data from cloud snapshot if configured
+  await restoreSnapshotFromCloudIfEmpty();
   const device = getLocalDeviceInfo();
 
   const app = express();
@@ -41,9 +49,30 @@ async function startServer() {
     next();
   });
 
+  // Auto-save cloud snapshot (debounced) whenever any API mutation succeeds
+  app.use('/api', (req, res, next) => {
+    if (
+      isCloudSnapshotConfigured() &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      !req.path.startsWith('/p2p/events-ticket') &&
+      !req.path.startsWith('/backups/cloud-snapshot')
+    ) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          scheduleCloudSnapshotPush();
+        }
+      });
+    }
+    next();
+  });
+
   // Health endpoint
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', device_id: device.deviceId });
+    res.json({
+      status: 'ok',
+      device_id: device.deviceId,
+      cloud_persistence: isCloudSnapshotConfigured(),
+    });
   });
 
   // Mount ERP, Admin & Decentralized P2P Mesh APIs
@@ -132,13 +161,28 @@ export class ErrorOverlay extends HTMLElement {}
     }
   );
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     initializeP2PNode(PORT);
-    console.log(`Mizan ERP listening on http://localhost:${PORT} (Device: ${device.deviceId})`);
+    console.log(`EAN Event listening on http://localhost:${PORT} (Device: ${device.deviceId})`);
+  });
+
+  // Flush final cloud snapshot cleanly before Render stops the container during a redeploy
+  const shutdown = async () => {
+    if (isCloudSnapshotConfigured()) {
+      await pushSnapshotToCloud().catch(() => {});
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 6000).unref();
+  };
+  process.once('SIGTERM', () => {
+    shutdown().catch(() => process.exit(0));
+  });
+  process.once('SIGINT', () => {
+    shutdown().catch(() => process.exit(0));
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Mizan ERP server:', err);
+  console.error('Failed to start EAN Event server:', err);
   process.exit(1);
 });

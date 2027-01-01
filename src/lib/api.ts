@@ -113,6 +113,40 @@ export async function uploadAttachmentFile(file: File): Promise<{ filename: stri
   });
 }
 
+export async function uploadBackupArchive(
+  file: File,
+  bootstrapPasscode?: string
+): Promise<{ ok: boolean; restored_users: number; restored_uploads: number; message: string }> {
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith('.zip') && !lower.endsWith('.sqlite') && !lower.endsWith('.db')) {
+    throw new Error('Please choose a .zip (Complete Data Archive) or .sqlite backup file.');
+  }
+  if (file.size > 22 * 1024 * 1024) {
+    throw new Error('Maximum upload backup size is 22 MB.');
+  }
+  const base64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read backup file.'));
+    reader.readAsDataURL(file);
+  });
+  return api<{ ok: boolean; restored_users: number; restored_uploads: number; message: string }>(
+    '/backups/upload-restore',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        filename: file.name,
+        content_base64: base64,
+        ...(bootstrapPasscode ? { bootstrap_passcode: bootstrapPasscode } : {}),
+      }),
+    }
+  );
+}
+
 export function exportRowsToExcel(title: string, rows: Array<Record<string, unknown>>) {
   const ws = XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ Message: 'No records' }]);
   const wb = XLSX.utils.book_new();

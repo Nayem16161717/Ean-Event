@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Globe, ShieldCheck, HardDrive, Lock } from 'lucide-react';
-import { api, setAuthToken } from '../lib/api';
+import React, { useState, useRef } from 'react';
+import { Globe, ShieldCheck, HardDrive, Lock, Upload } from 'lucide-react';
+import { api, setAuthToken, uploadBackupArchive } from '../lib/api';
 import { t } from '../lib/i18n';
 import type { AuthUser, Language } from '../shared/types';
 import { Button, Field, Input } from './ui';
@@ -15,6 +15,7 @@ interface AuthGateProps {
   lang: Language;
   onToggleLang: () => void;
   onAuthenticated: (user: AuthUser) => void;
+  onBackupRestored?: () => void;
 }
 
 export function AuthGate({
@@ -26,9 +27,12 @@ export function AuthGate({
   lang,
   onToggleLang,
   onAuthenticated,
+  onBackupRestored,
 }: AuthGateProps) {
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [loading, setLoading] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Login state
   const [identifier, setIdentifier] = useState('');
@@ -169,6 +173,11 @@ export function AuthGate({
               {error}
             </div>
           )}
+          {info && (
+            <div className="mt-5 p-3 rounded-md border border-emerald-200 bg-emerald-50 text-xs text-emerald-800">
+              {info}
+            </div>
+          )}
 
           {needsSetup ? (
             <form onSubmit={handleSetup} className="mt-6 space-y-4">
@@ -231,10 +240,50 @@ export function AuthGate({
                   />
                 </Field>
               )}
-              <div className="pt-2">
+              <div className="pt-2 space-y-3">
                 <Button type="submit" variant="primary" className="w-full" disabled={loading}>
                   {loading ? '...' : t(lang, 'createSuperAdmin')}
                 </Button>
+                <div className="border-t border-slate-200 pt-3 flex items-center justify-between gap-3">
+                  <span className="text-xs text-slate-500">
+                    {lang === 'ar'
+                      ? 'هل لديك نسخة احتياطية سابقة؟'
+                      : 'Already have a backup from before an update?'}
+                  </span>
+                  <input
+                    ref={restoreInputRef}
+                    type="file"
+                    accept=".zip,.sqlite,.db"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setError('');
+                      setInfo('');
+                      setLoading(true);
+                      try {
+                        const res = await uploadBackupArchive(file, passcode || undefined);
+                        setInfo(res.message);
+                        onBackupRestored?.();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Restore failed.');
+                      } finally {
+                        setLoading(false);
+                      }
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={loading}
+                    onClick={() => restoreInputRef.current?.click()}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{lang === 'ar' ? 'استعادة نسخة' : 'Restore Backup'}</span>
+                  </Button>
+                </div>
               </div>
             </form>
           ) : (

@@ -285,6 +285,9 @@ export default function App() {
           setUser(u);
           setActiveView('dashboard');
         }}
+        onBackupRestored={() => {
+          checkAuthStatus();
+        }}
       />
     );
   }
