@@ -625,10 +625,12 @@ export function BackupView({
   user,
   lang,
   notify,
+  onFullWipeComplete,
 }: {
   user: AuthUser;
   lang: Language;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
+  onFullWipeComplete?: () => void;
 }) {
   const isSuperAdmin = user.role === 'super_admin';
   const [backups, setBackups] = useState<BackupRecord[]>([]);
@@ -636,11 +638,14 @@ export function BackupView({
   const [notes, setNotes] = useState('');
   const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
   const [downloadingArchive, setDownloadingArchive] = useState(false);
+  const [exportToken, setExportToken] = useState<string | null>(null);
+  const [exportedAt, setExportedAt] = useState<string | null>(null);
 
   const [resetOpen, setResetOpen] = useState(false);
   const [resetPassword, setResetPassword] = useState('');
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [removeOtherUsers, setRemoveOtherUsers] = useState(false);
+  const [wipeSuperAdmin, setWipeSuperAdmin] = useState(false);
   const [resetSettings, setResetSettings] = useState(false);
   const [resetting, setResetting] = useState(false);
 
@@ -675,11 +680,15 @@ export function BackupView({
     setDownloadingArchive(true);
     try {
       const stamp = new Date().toISOString().slice(0, 10);
-      await downloadProtectedFile(
+      const { exportToken: token } = await downloadProtectedFile(
         '/backups/export-complete-archive',
-        `Mizan-ERP-Complete-Data-${stamp}.zip`
+        `EAN-Event-Complete-Data-${stamp}.zip`
       );
-      notify('success', 'Complete company data archive (.zip: JSON + Excel + SQLite) downloaded.');
+      if (token) {
+        setExportToken(token);
+        setExportedAt(new Date().toLocaleTimeString());
+      }
+      notify('success', 'Complete company data archive (.zip: JSON + Excel + SQLite + Uploads) downloaded.');
       load();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Complete archive download failed.');
@@ -690,26 +699,41 @@ export function BackupView({
 
   async function handleFreshStart(e: React.FormEvent) {
     e.preventDefault();
+    if (!exportToken) {
+      notify('error', 'Mandatory backup required: Please download the complete data archive (.zip) first.');
+      return;
+    }
     setResetting(true);
     try {
-      const res = await api<{ ok: boolean; safety_backup_filename: string; message: string }>(
-        '/system/fresh-start',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            password: resetPassword,
-            confirmation: resetConfirmText.trim(),
-            remove_other_users: removeOtherUsers,
-            reset_company_settings: resetSettings,
-          }),
-        }
-      );
+      const res = await api<{
+        ok: boolean;
+        wiped_all_users?: boolean;
+        safety_backup_filename: string;
+        message: string;
+      }>('/system/fresh-start', {
+        method: 'POST',
+        body: JSON.stringify({
+          password: resetPassword,
+          confirmation: resetConfirmText.trim(),
+          export_token: exportToken,
+          remove_other_users: wipeSuperAdmin ? true : removeOtherUsers,
+          wipe_super_admin: wipeSuperAdmin,
+          reset_company_settings: wipeSuperAdmin ? true : resetSettings,
+        }),
+      });
       notify('success', `${res.message} Safety backup: ${res.safety_backup_filename}`);
       setResetOpen(false);
       setResetPassword('');
       setResetConfirmText('');
       setRemoveOtherUsers(false);
+      setWipeSuperAdmin(false);
       setResetSettings(false);
+      setExportToken(null);
+      setExportedAt(null);
+      if (res.wiped_all_users && onFullWipeComplete) {
+        onFullWipeComplete();
+        return;
+      }
       load();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Fresh start reset failed.');
@@ -777,7 +801,7 @@ export function BackupView({
         <Surface className="p-5 space-y-3">
           <h3 className="text-sm font-semibold text-slate-900">Download Complete Company Data (.zip)</h3>
           <p className="text-xs text-slate-500">
-            Exports 100% of company records in one downloadable archive: structured JSON (no password hashes), a multi-sheet Excel workbook (<code>.xlsx</code>), and an atomic SQLite snapshot (<code>.sqlite</code>) for restoration.
+            Exports 100% of company records in one downloadable archive: structured JSON (no password hashes), a multi-sheet Excel workbook (<code>.xlsx</code>), an atomic SQLite snapshot (<code>.sqlite</code>), and all uploaded attachments (<code>uploads/</code>).
           </p>
           <Button variant="primary" size="sm" onClick={downloadCompleteArchive} disabled={downloadingArchive}>
             <Download className="w-4 h-4" />
@@ -789,11 +813,11 @@ export function BackupView({
           <Surface className="p-5 space-y-3 border-rose-200 bg-rose-50/30">
             <h3 className="text-sm font-semibold text-rose-900">Fresh Start — Clear Data &amp; Begin Cleanly</h3>
             <p className="text-xs text-rose-800">
-              Download the complete data archive first! This clears all products, suppliers, POs, GRNs, payments, inventory, departments, projects, employees, and attachments while keeping your Super Admin login intact. An automatic safety backup is saved first.
+              Requires downloading the complete data archive first (mandatory). Clears all company records, attachments, and optionally <strong>ALL accounts including Admin &amp; Super Admin</strong> so you can start completely fresh from the Setup screen.
             </p>
             <Button variant="secondary" size="sm" className="border-rose-300 text-rose-700 hover:bg-rose-100" onClick={() => setResetOpen(true)}>
               <Trash2 className="w-4 h-4" />
-              <span>Fresh Start / Reset Company Data</span>
+              <span>Fresh Start / Reset All Data</span>
             </Button>
           </Surface>
         )}
@@ -873,31 +897,76 @@ export function BackupView({
         open={resetOpen}
         onClose={() => setResetOpen(false)}
         title="Fresh Start — Reset All Company Data"
-        subtitle="An automatic SQLite safety backup will be saved first. Your Super Admin account stays active."
+        subtitle="Mandatory backup download required before wiping data. An automatic server snapshot is also created."
         width="max-w-lg"
       >
         <form onSubmit={handleFreshStart} className="space-y-4">
-          <div className="p-3 rounded border border-amber-200 bg-amber-50 text-xs text-amber-900">
-            Have you downloaded <strong>Mizan-ERP-Complete-Data.zip</strong>? Do that first if you want an offline copy in Excel, JSON, and SQLite.
+          <div className={`p-3.5 rounded border text-xs space-y-2.5 ${exportToken ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-amber-300 bg-amber-50 text-amber-950'}`}>
+            <p className="font-semibold">
+              {exportToken
+                ? `Step 1 Complete — Complete archive downloaded at ${exportedAt}`
+                : 'Step 1 (Mandatory) — Download Complete Data Archive (.zip) first'}
+            </p>
+            <p>
+              Includes all records in JSON, multi-sheet Excel (<code>.xlsx</code>), SQLite (<code>.sqlite</code>), and uploaded attachments. The reset button below stays locked until you download this archive.
+            </p>
+            <Button
+              type="button"
+              variant={exportToken ? 'secondary' : 'primary'}
+              size="sm"
+              onClick={downloadCompleteArchive}
+              disabled={downloadingArchive}
+            >
+              <Download className="w-4 h-4" />
+              <span>
+                {downloadingArchive
+                  ? 'Preparing Complete Archive…'
+                  : exportToken
+                    ? 'Download Complete Data Again (.zip)'
+                    : 'Download Complete Data (.zip)'}
+              </span>
+            </Button>
           </div>
+
           <div className="space-y-2 text-xs text-slate-700">
-            <label className="flex items-center gap-2">
+            <label className="flex items-start gap-2">
               <input
                 type="checkbox"
-                checked={removeOtherUsers}
+                checked={wipeSuperAdmin || removeOtherUsers}
+                disabled={wipeSuperAdmin}
                 onChange={(e) => setRemoveOtherUsers(e.target.checked)}
+                className="mt-0.5"
               />
-              <span>Also remove all Managers and Users (keep only my Super Admin account)</span>
+              <span>Remove all Managers, Admins, and Users (keep only my Super Admin account)</span>
             </label>
-            <label className="flex items-center gap-2">
+            <label className="flex items-start gap-2 p-2 rounded border border-rose-200 bg-rose-50/70 text-rose-900 font-medium">
               <input
                 type="checkbox"
-                checked={resetSettings}
+                checked={wipeSuperAdmin}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setWipeSuperAdmin(checked);
+                  if (checked) {
+                    setRemoveOtherUsers(true);
+                    setResetSettings(true);
+                  }
+                }}
+                className="mt-0.5"
+              />
+              <span>Also delete ALL accounts including Admin &amp; Super Admin and return to First-Time Setup</span>
+            </label>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={wipeSuperAdmin || resetSettings}
+                disabled={wipeSuperAdmin}
                 onChange={(e) => setResetSettings(e.target.checked)}
+                className="mt-0.5"
               />
               <span>Reset company name, VAT rate, and policy settings back to defaults</span>
             </label>
           </div>
+
           <Field label="Current Super Admin Password" required>
             <Input
               type="password"
@@ -916,16 +985,20 @@ export function BackupView({
             />
           </Field>
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setResetOpen(false)}>
+            <Button type="button" variant="secondary" onClick={() => setResetOpen(false)}>
               {t(lang, 'cancel')}
             </Button>
             <Button
               type="submit"
               variant="primary"
               className="bg-rose-600 hover:bg-rose-700 border-rose-700"
-              disabled={resetting || resetConfirmText.trim() !== 'RESET' || !resetPassword}
+              disabled={!exportToken || resetting || resetConfirmText.trim() !== 'RESET' || !resetPassword}
             >
-              {resetting ? 'Resetting…' : 'Confirm Fresh Start'}
+              {resetting
+                ? 'Resetting…'
+                : wipeSuperAdmin
+                  ? 'Wipe Everything & Restart Setup'
+                  : 'Confirm Fresh Start'}
             </Button>
           </div>
         </form>
@@ -1172,22 +1245,46 @@ export function SettingsDesktopView({
         </div>
       </Surface>
 
+      <Surface className="p-6 flex flex-wrap items-center justify-between gap-4 border-l-4 border-l-emerald-600">
+        <div className="flex items-start gap-3">
+          <div className="p-2 rounded bg-emerald-50 text-emerald-700 shrink-0">
+            <Download className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Instant Windows Desktop App Installer (Shared Live Cloud Database)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
+              Download and double-click <code>Install-EAN-Event-Desktop.bat</code> on any Windows 10/11 PC. It instantly adds <strong>EAN Event</strong> to your Desktop &amp; Start Menu as a standalone app window with <strong>zero Node.js setup</strong>, connected directly to the <strong>same live cloud database</strong> as this website.
+            </p>
+          </div>
+        </div>
+        <a
+          href={`/api/delivery/windows-shortcut?url=${encodeURIComponent(typeof window !== 'undefined' ? window.location.origin : '')}`}
+          download="Install-EAN-Event-Desktop.bat"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-emerald-700 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap"
+        >
+          <Download className="w-4 h-4" />
+          <span>Download Windows Installer (.bat)</span>
+        </a>
+      </Surface>
+
       <Surface className="overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">Windows Desktop Installer, Supabase Schema & Documentation</h3>
+            <h3 className="text-sm font-semibold text-slate-900">Developer Source Package &amp; Offline .exe Build Tools</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Download the complete source package (.zip — opens natively in Windows &amp; WinRAR; excludes local secrets and DB) or individual runbooks.
+              Source code only (no pre-compiled <code>.exe</code> inside the zip). Use <code>Build-Windows-EXE-Installer.bat</code> on Windows or GitHub Actions to compile a standalone offline <code>.exe</code> with a separate local database.
             </p>
           </div>
           {canManage && (
             <Button
-              variant="primary"
+              variant="secondary"
               size="sm"
-              onClick={() => downloadProtectedFile('/delivery/download-package', 'Mizan-ERP-Source-Package.zip')}
+              onClick={() => downloadProtectedFile('/delivery/download-package', 'EAN-Event-Source-Package.zip')}
             >
               <Download className="w-4 h-4" />
-              <span>Download Full Package (.zip)</span>
+              <span>Download Source Package (.zip)</span>
             </Button>
           )}
         </div>

@@ -329,7 +329,19 @@ export default function App() {
       case 'sync':
         return <SyncDevicesView user={user!} lang={lang} onSyncChanged={refreshMeta} notify={notify} />;
       case 'backup':
-        return <BackupView user={user!} lang={lang} notify={notify} />;
+        return (
+          <BackupView
+            user={user!}
+            lang={lang}
+            notify={notify}
+            onFullWipeComplete={() => {
+              setAuthToken(null);
+              setUser(null);
+              setActiveView('dashboard');
+              checkAuthStatus();
+            }}
+          />
+        );
       case 'audit':
         return <AuditLogsView lang={lang} />;
       case 'settings':

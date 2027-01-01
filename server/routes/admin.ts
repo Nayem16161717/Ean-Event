@@ -1123,9 +1123,21 @@ adminRouter.post('/backups/restore', authenticate, requirePermission('backup.man
   }
 });
 
-// --- Complete Company Data Archive (.zip: JSON + Multi-Sheet Excel + Atomic SQLite DB) ---
+// Short-lived tokens proving the Super Admin downloaded a complete archive before wiping data
+const EXPORT_TOKEN_TTL_MS = 30 * 60 * 1000;
+const recentCompleteExports = new Map<string, { userId: string; expiresAt: number; filename: string }>();
+
+function pruneExportTokens() {
+  const now = Date.now();
+  for (const [token, entry] of recentCompleteExports.entries()) {
+    if (entry.expiresAt <= now) recentCompleteExports.delete(token);
+  }
+}
+
+// --- Complete Company Data Archive (.zip: JSON + Multi-Sheet Excel + Atomic SQLite DB + Uploads) ---
 adminRouter.get('/backups/export-complete-archive', authenticate, requirePermission('backup.manage'), async (req, res) => {
   try {
+    pruneExportTokens();
     const db = getDb();
     const stamp = new Date().toISOString().slice(0, 10);
     const zip = new JSZip();
@@ -1171,16 +1183,29 @@ adminRouter.get('/backups/export-complete-archive', authenticate, requirePermiss
       XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
     }
     const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
-    zip.file(`Mizan-ERP-All-Records-${stamp}.xlsx`, xlsxBuf);
+    zip.file(`EAN-Event-All-Records-${stamp}.xlsx`, xlsxBuf);
 
     // 3. Atomic SQLite database snapshot for full restore later
     const safetySnap = backupDatabase('manual', req.user!.full_name, `Complete archive export (${stamp})`);
     const snapPath = resolveSafeSubpath(BACKUPS_DIR, safetySnap.filename);
     if (snapPath && fs.existsSync(snapPath)) {
-      zip.file('mizan_erp_database.sqlite', fs.readFileSync(snapPath));
+      zip.file('ean_event_database.sqlite', fs.readFileSync(snapPath));
     }
 
-    // 4. Short README
+    // 4. Uploaded invoices & attachments
+    let uploadCount = 0;
+    if (fs.existsSync(UPLOADS_DIR)) {
+      const baseDir = path.resolve(UPLOADS_DIR);
+      for (const entry of fs.readdirSync(baseDir)) {
+        const target = path.resolve(baseDir, path.basename(entry));
+        if (target.startsWith(baseDir + path.sep) && fs.statSync(target).isFile()) {
+          zip.file(`uploads/${path.basename(entry)}`, fs.readFileSync(target));
+          uploadCount += 1;
+        }
+      }
+    }
+
+    // 5. Short README
     zip.file(
       'README.txt',
       [
@@ -1190,11 +1215,12 @@ adminRouter.get('/backups/export-complete-archive', authenticate, requirePermiss
         '',
         'Included files:',
         '1. company_data_complete.json — Complete structured backup (password hashes excluded).',
-        `2. Mizan-ERP-All-Records-${stamp}.xlsx — All ERP tables in separate Excel worksheets.`,
-        '3. mizan_erp_database.sqlite — Full SQLite snapshot for restoration.',
+        `2. EAN-Event-All-Records-${stamp}.xlsx — All ERP tables in separate Excel worksheets.`,
+        '3. ean_event_database.sqlite — Full SQLite snapshot for restoration.',
+        `4. uploads/ — ${uploadCount} uploaded invoice/attachment file(s).`,
         '',
         'To start fresh in EAN Event:',
-        'Open Backup -> Download Complete Data Archive first, then use Fresh Start (Super Admin password + RESET).',
+        'Download this archive first, then use Fresh Start (Super Admin password + RESET).',
       ].join('\r\n')
     );
 
@@ -1202,6 +1228,13 @@ adminRouter.get('/backups/export-complete-archive', authenticate, requirePermiss
       type: 'nodebuffer',
       compression: 'DEFLATE',
       compressionOptions: { level: 6 },
+    });
+
+    const exportToken = crypto.randomBytes(24).toString('hex');
+    recentCompleteExports.set(exportToken, {
+      userId: req.user!.id,
+      expiresAt: Date.now() + EXPORT_TOKEN_TTL_MS,
+      filename: safetySnap.filename,
     });
 
     writeAuditLog(db, {
@@ -1215,28 +1248,40 @@ adminRouter.get('/backups/export-complete-archive', authenticate, requirePermiss
     });
 
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="Mizan-ERP-Complete-Data-${stamp}.zip"`);
+    res.setHeader('X-Export-Token', exportToken);
+    res.setHeader('Access-Control-Expose-Headers', 'X-Export-Token, Content-Disposition');
+    res.setHeader('Content-Disposition', `attachment; filename="EAN-Event-Complete-Data-${stamp}.zip"`);
     res.send(buffer);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Archive export failed.' });
   }
 });
 
-// --- Fresh Start / Safe Company Data Reset (Super Admin Only + Password Verification) ---
+// --- Fresh Start / Complete Data Wipe (Super Admin Only + Mandatory Archive Export + Password Verification) ---
 adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
+  pruneExportTokens();
   if (req.user!.role !== 'super_admin') {
     return res.status(403).json({ error: 'Only Super Admin can reset company data for a fresh start.' });
   }
   const schema = z.object({
     password: z.string().min(1),
     confirmation: z.literal('RESET'),
+    export_token: z.string().min(16),
     remove_other_users: z.boolean().optional(),
+    wipe_super_admin: z.boolean().optional(),
     reset_company_settings: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
-      error: 'Please enter your current Super Admin password and type RESET exactly to confirm.',
+      error: 'Please download the complete data archive (.zip) first, enter your Super Admin password, and type RESET exactly.',
+    });
+  }
+
+  const exportEntry = recentCompleteExports.get(parsed.data.export_token);
+  if (!exportEntry || exportEntry.userId !== req.user!.id || exportEntry.expiresAt <= Date.now()) {
+    return res.status(400).json({
+      error: 'Mandatory backup required: Please download the complete company data archive (.zip) before wiping all data.',
     });
   }
 
@@ -1250,13 +1295,19 @@ adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
   }
 
   try {
+    // Consume the single-use export token only after password checks out
+    recentCompleteExports.delete(parsed.data.export_token);
+
     // 1. Always create an automatic pre-reset SQLite safety backup first
     const safetyBackup = backupDatabase(
       'pre_restore',
       actorRow.full_name,
-      'Automatic full safety snapshot before Fresh Start reset'
+      parsed.data.wipe_super_admin
+        ? 'Automatic full safety snapshot before Complete Wipe (including Super Admin)'
+        : 'Automatic full safety snapshot before Fresh Start reset'
     );
 
+    const wipeAllUsers = Boolean(parsed.data.wipe_super_admin);
     const ts = nowIso();
     withTransaction((tx) => {
       // Clear operational records in FK-safe child-to-parent order
@@ -1291,13 +1342,19 @@ adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
          VALUES ('store-main', 'MAIN', 'Main Store', 'المستودع الرئيسي', 'HQ', 1, 'active', ?, ?)`
       ).run(ts, ts);
 
-      if (parsed.data.remove_other_users) {
+      if (wipeAllUsers) {
+        // Delete ALL users (including Admins and Super Admins), sessions, overrides, and audit logs
+        tx.prepare(`DELETE FROM sessions`).run();
+        tx.prepare(`DELETE FROM user_permission_overrides`).run();
+        tx.prepare(`DELETE FROM audit_logs`).run();
+        tx.prepare(`DELETE FROM users`).run();
+      } else if (parsed.data.remove_other_users) {
         tx.prepare(`DELETE FROM sessions WHERE user_id != ?`).run(actorRow.id);
         tx.prepare(`DELETE FROM user_permission_overrides WHERE user_id != ?`).run(actorRow.id);
         tx.prepare(`DELETE FROM users WHERE id != ?`).run(actorRow.id);
       }
 
-      if (parsed.data.reset_company_settings) {
+      if (wipeAllUsers || parsed.data.reset_company_settings) {
         tx.prepare(
           `UPDATE company_settings
            SET company_name = 'EAN Event', company_name_ar = 'EAN Event',
@@ -1311,20 +1368,23 @@ adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
 
       tx.prepare(`UPDATE sync_state SET sync_cursor = 0, pending_downloads = 0, last_sync_at = ?, updated_at = ? WHERE id = 1`).run(ts, ts);
 
-      writeAuditLog(tx, {
-        userId: actorRow.id,
-        userName: actorRow.full_name,
-        userRole: actorRow.role,
-        deviceId: req.user!.device_id,
-        action: 'SYSTEM_FRESH_START',
-        module: 'Backup',
-        recordId: safetyBackup.filename,
-        newValue: {
-          safety_backup: safetyBackup.filename,
-          remove_other_users: Boolean(parsed.data.remove_other_users),
-          reset_company_settings: Boolean(parsed.data.reset_company_settings),
-        },
-      });
+      if (!wipeAllUsers) {
+        writeAuditLog(tx, {
+          userId: actorRow.id,
+          userName: actorRow.full_name,
+          userRole: actorRow.role,
+          deviceId: req.user!.device_id,
+          action: 'SYSTEM_FRESH_START',
+          module: 'Backup',
+          recordId: safetyBackup.filename,
+          newValue: {
+            safety_backup: safetyBackup.filename,
+            export_backup: exportEntry.filename,
+            remove_other_users: Boolean(parsed.data.remove_other_users),
+            reset_company_settings: Boolean(parsed.data.reset_company_settings),
+          },
+        });
+      }
     });
 
     // Safely remove uploaded invoice/attachment files
@@ -1349,8 +1409,11 @@ adminRouter.post('/system/fresh-start', authenticate, (req, res) => {
 
     res.json({
       ok: true,
+      wiped_all_users: wipeAllUsers,
       safety_backup_filename: safetyBackup.filename,
-      message: 'All company operational data has been cleared for a fresh start. A safety backup was saved automatically.',
+      message: wipeAllUsers
+        ? 'All company data and ALL accounts (including Admin and Super Admin) have been cleared. Redirecting to first-time setup.'
+        : 'All company operational data has been cleared for a fresh start. A safety backup was saved automatically.',
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Fresh start reset failed.' });
@@ -1468,16 +1531,82 @@ const DELIVERY_FILES: Record<string, { label: string; relPath: string }> = {
   'windows-build': { label: 'Build Windows .exe Installer', relPath: 'docs/WINDOWS_INSTALLER_BUILD.md' },
 };
 
-// Public safe launcher download (contains only the app URL, zero secrets)
-adminRouter.get('/delivery/windows-shortcut', (_req, res) => {
-  const root = path.resolve(process.cwd());
-  const abs = path.resolve(root, 'Install-Mizan-ERP-Shortcut.bat');
-  if (!abs.startsWith(root + path.sep) || !fs.existsSync(abs)) {
-    return res.status(404).json({ error: 'Shortcut installer not found.' });
+// Public safe cloud-connected Windows Desktop App installer (zero secrets, strictly sanitized URL)
+function resolveSafeAppOrigin(rawParam: unknown, req: import('express').Request): string {
+  const candidates: string[] = [];
+  if (typeof rawParam === 'string' && rawParam.trim()) {
+    candidates.push(rawParam.trim());
   }
-  res.setHeader('Content-Disposition', 'attachment; filename="Install-Mizan-ERP-Shortcut.bat"');
-  const crlf = fs.readFileSync(abs, 'utf8').replace(/\r?\n/g, '\r\n');
-  res.type('application/octet-stream').send(crlf);
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol || 'https';
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  if (host) {
+    candidates.push(`${proto}://${host}`);
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      const origin = parsed.origin;
+      if (/^[a-zA-Z0-9.:/-]+$/.test(origin)) return origin;
+    } catch {
+      // try next candidate
+    }
+  }
+  return 'https://ean-event.onrender.com';
+}
+
+adminRouter.get('/delivery/windows-shortcut', (req, res) => {
+  const appUrl = resolveSafeAppOrigin(req.query.url, req);
+  const scriptLines = [
+    '@echo off',
+    'setlocal',
+    'title EAN Event - Windows Desktop App Installer',
+    '',
+    'echo ====================================================================',
+    'echo   EAN Event - Windows Desktop App Installer (Shared Cloud Database)',
+    'echo ====================================================================',
+    'echo.',
+    `set "APP_URL=${appUrl}"`,
+    'set "EDGE=%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe"',
+    'if not exist "%EDGE%" set "EDGE=%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe"',
+    'if not exist "%EDGE%" set "EDGE=%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe"',
+    'if not exist "%EDGE%" set "EDGE=%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe"',
+    '',
+    'if not exist "%EDGE%" (',
+    '  echo [INFO] Opening EAN Event in your default browser...',
+    '  start "" "%APP_URL%"',
+    '  echo Bookmark this URL or install Microsoft Edge / Chrome for standalone app window mode.',
+    '  pause',
+    '  exit /b 0',
+    ')',
+    '',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command ^',
+    '  "$shell = New-Object -ComObject WScript.Shell;" ^',
+    '  "$desktop = [Environment]::GetFolderPath(\'Desktop\') + \'\\EAN Event.lnk\';" ^',
+    '  "$startMenu = [Environment]::GetFolderPath(\'Programs\') + \'\\EAN Event.lnk\';" ^',
+    '  "foreach ($p in @($desktop, $startMenu)) {" ^',
+    '  "  $s = $shell.CreateShortcut($p);" ^',
+    '  "  $s.TargetPath = \'%EDGE%\';" ^',
+    '  "  $s.Arguments = \'--app=%APP_URL%\';" ^',
+    '  "  $s.Description = \'EAN Event Desktop App (Connected to Shared Cloud Database)\';" ^',
+    '  "  $s.Save();" ^',
+    '  "}"',
+    '',
+    'echo [SUCCESS] EAN Event has been installed on your computer:',
+    'echo   - Desktop shortcut:     EAN Event',
+    'echo   - Start Menu app:       EAN Event',
+    `echo   - Live Cloud Database:  ${appUrl}`,
+    'echo.',
+    'echo Everyone using either this Desktop App or the website shares the SAME live data.',
+    'echo Launching EAN Event now...',
+    'start "" "%EDGE%" --app=%APP_URL%',
+    'timeout /t 3 >nul',
+    'exit /b 0',
+    '',
+  ];
+  res.setHeader('Content-Disposition', 'attachment; filename="Install-EAN-Event-Desktop.bat"');
+  res.type('application/octet-stream').send(scriptLines.join('\r\n'));
 });
 
 adminRouter.get('/delivery/files', authenticate, (_req, res) => {

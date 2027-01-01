@@ -21,6 +21,14 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 COPY --from=builder /app/public ./public
+COPY --from=builder /app/src ./src
+COPY --from=builder /app/server ./server
+COPY --from=builder /app/electron ./electron
+COPY --from=builder /app/docs ./docs
+COPY --from=builder /app/supabase ./supabase
+COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/.github ./.github
+COPY --from=builder /app/Build-Windows-EXE-Installer.bat /app/Install-Mizan-ERP-Shortcut.bat /app/README-START-HERE.txt /app/electron-builder.yml /app/index.html /app/metadata.json /app/server.ts /app/tsconfig.json /app/vite.config.ts /app/.env.example ./
 
 RUN mkdir -p /app/data/backups /app/data/uploads
 

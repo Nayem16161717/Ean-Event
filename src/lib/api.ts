@@ -59,7 +59,10 @@ export async function api<T = Record<string, unknown>>(
   return data as T;
 }
 
-export async function downloadProtectedFile(path: string, filename: string) {
+export async function downloadProtectedFile(
+  path: string,
+  filename: string
+): Promise<{ exportToken: string | null }> {
   const headers: Record<string, string> = {};
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
@@ -69,6 +72,7 @@ export async function downloadProtectedFile(path: string, filename: string) {
     const errText = await res.text();
     throw new Error(errText || `Download failed (${res.status})`);
   }
+  const exportToken = res.headers.get('X-Export-Token');
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -78,6 +82,7 @@ export async function downloadProtectedFile(path: string, filename: string) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+  return { exportToken };
 }
 
 export async function uploadAttachmentFile(file: File): Promise<{ filename: string; url: string }> {
