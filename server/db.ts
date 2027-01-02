@@ -985,3 +985,57 @@ export function restoreDatabaseFromFile(backupFilename: string, actorName: strin
   // Re-open and run schema verification
   getDb();
 }
+
+export function runDatabaseIntegrityCheck(): {
+  ok: boolean;
+  result: string;
+  size_bytes: number;
+  user_count: number;
+  product_count: number;
+  checked_at: string;
+} {
+  const db = getDb();
+  const row = db.prepare(`PRAGMA integrity_check`).get() as { integrity_check: string } | undefined;
+  const userCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number }).cnt;
+  const productCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM products`).get() as { cnt: number }).cnt;
+  let sizeBytes = 0;
+  try {
+    if (fs.existsSync(DB_PATH)) {
+      sizeBytes = fs.statSync(DB_PATH).size;
+    }
+  } catch {
+    sizeBytes = 0;
+  }
+  const result = row?.integrity_check || 'unknown';
+  return {
+    ok: result === 'ok',
+    result,
+    size_bytes: sizeBytes,
+    user_count: userCount,
+    product_count: productCount,
+    checked_at: nowIso(),
+  };
+}
+
+export function pruneOldAutoBackups(keepCount = 14) {
+  try {
+    const db = getDb();
+    const autos = db
+      .prepare(`SELECT id, filename FROM backups WHERE backup_type = 'auto' ORDER BY created_at DESC`)
+      .all() as Array<{ id: string; filename: string }>;
+    if (autos.length <= keepCount) return;
+    for (const old of autos.slice(keepCount)) {
+      const target = resolveSafeSubpath(BACKUPS_DIR, old.filename);
+      if (target && fs.existsSync(target)) {
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          // ignore
+        }
+      }
+      db.prepare(`DELETE FROM backups WHERE id = ?`).run(old.id);
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}

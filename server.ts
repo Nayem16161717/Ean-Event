@@ -2,7 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
-import { getDb, getLocalDeviceInfo } from './server/db.ts';
+import { backupDatabase, getDb, getLocalDeviceInfo, pruneOldAutoBackups } from './server/db.ts';
 import { adminRouter } from './server/routes/admin.ts';
 import { erpRouter } from './server/routes/erp.ts';
 import { p2pRouter } from './server/routes/p2p.ts';
@@ -166,8 +166,56 @@ export class ErrorOverlay extends HTMLElement {}
     console.log(`EAN Event listening on http://localhost:${PORT} (Device: ${device.deviceId})`);
   });
 
+  // Scheduled automatic local SQLite backup + retention pruning + cloud mirror
+  let lastAutoBackupMs = 0;
+  try {
+    const latestAuto = getDb()
+      .prepare(`SELECT created_at FROM backups WHERE backup_type = 'auto' ORDER BY created_at DESC LIMIT 1`)
+      .get() as { created_at: string } | undefined;
+    if (latestAuto?.created_at) {
+      const parsed = Date.parse(latestAuto.created_at);
+      if (Number.isFinite(parsed)) lastAutoBackupMs = parsed;
+    }
+  } catch {
+    lastAutoBackupMs = 0;
+  }
+
+  const runScheduledBackupCheck = () => {
+    try {
+      const db = getDb();
+      const userCnt = (db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number }).cnt;
+      if (userCnt === 0) return;
+
+      const settings = db
+        .prepare(`SELECT backup_frequency_hours FROM company_settings WHERE id = 1`)
+        .get() as { backup_frequency_hours?: number | null } | undefined;
+      const rawHours = Number(settings?.backup_frequency_hours || 24);
+      const freqHours = Math.min(168, Math.max(1, Number.isFinite(rawHours) ? rawHours : 24));
+      const intervalMs = freqHours * 60 * 60 * 1000;
+
+      if (Date.now() - lastAutoBackupMs < intervalMs) return;
+
+      backupDatabase('auto', 'System Scheduler', `Automatic scheduled backup (every ${freqHours}h)`);
+      pruneOldAutoBackups(14);
+      lastAutoBackupMs = Date.now();
+      if (isCloudSnapshotConfigured()) {
+        pushSnapshotToCloud().catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[AutoBackup] Scheduled backup check failed:', err instanceof Error ? err.message : err);
+    }
+  };
+
+  const autoBackupTimer = setInterval(runScheduledBackupCheck, 15 * 60 * 1000);
+  autoBackupTimer.unref?.();
+  // Run an initial delayed check shortly after startup so overdue backups are caught
+  const startupBackupTimer = setTimeout(runScheduledBackupCheck, 60 * 1000);
+  startupBackupTimer.unref?.();
+
   // Flush final cloud snapshot cleanly before Render stops the container during a redeploy
   const shutdown = async () => {
+    clearInterval(autoBackupTimer);
+    clearTimeout(startupBackupTimer);
     if (isCloudSnapshotConfigured()) {
       await pushSnapshotToCloud().catch(() => {});
     }

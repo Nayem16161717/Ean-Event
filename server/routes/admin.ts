@@ -11,7 +11,9 @@ import { emitUiEvent } from '../p2p.ts';
 import {
   getCloudSnapshotStatus,
   isValidSqliteBuffer,
+  listCloudHistory,
   pushSnapshotToCloud,
+  restoreFromCloudHistory,
 } from '../cloudSnapshot.ts';
 import {
   BACKUPS_DIR,
@@ -27,6 +29,7 @@ import {
   nowIso,
   resolveSafeSubpath,
   restoreDatabaseFromFile,
+  runDatabaseIntegrityCheck,
   withTransaction,
   writeAuditLog,
 } from '../db.ts';
@@ -1210,6 +1213,69 @@ adminRouter.post('/backups/cloud-snapshot/push', authenticate, requirePermission
     return res.status(400).json({ ok: false, error: result.message, status: getCloudSnapshotStatus() });
   }
   res.json({ ok: true, message: result.message, status: getCloudSnapshotStatus() });
+});
+
+adminRouter.get('/backups/health', authenticate, requirePermission('backup.manage'), (_req, res) => {
+  try {
+    const health = runDatabaseIntegrityCheck();
+    res.json(health);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Integrity check failed.' });
+  }
+});
+
+adminRouter.get('/backups/cloud-history', authenticate, requirePermission('backup.manage'), async (_req, res) => {
+  try {
+    const items = await listCloudHistory();
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load cloud history.' });
+  }
+});
+
+adminRouter.post('/backups/cloud-history/restore', authenticate, async (req, res) => {
+  if (req.user?.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Only Super Admin can restore from daily cloud history.' });
+  }
+  const ip = getClientIp(req);
+  const rl = consumeRateLimit(`cloud-history-restore:${ip}`, 5, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: `Too many restore attempts. Try again in ${rl.retryAfterSec}s.` });
+  }
+
+  const schema = z.object({
+    filename: z.string().regex(/^ean_event_\d{4}-\d{2}-\d{2}\.sqlite$/, 'Invalid snapshot filename.'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid cloud history snapshot filename.' });
+  }
+
+  try {
+    const result = await restoreFromCloudHistory(parsed.data.filename, req.user.full_name);
+    const restoredDb = getDb();
+    writeAuditLog(restoredDb, {
+      userId: req.user.id,
+      userName: req.user.full_name,
+      userRole: req.user.role,
+      deviceId: req.user.device_id,
+      action: 'CLOUD_HISTORY_RESTORED',
+      module: 'Backup',
+      recordId: parsed.data.filename,
+      newValue: { restored_users: result.restored_users },
+    });
+    emitUiEvent('ledger:updated', {
+      tx_id: 'cloud-history-restore',
+      entity_type: 'system',
+      operation: 'restore',
+      remote: false,
+      at: nowIso(),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Cloud history restore failed.' });
+  }
 });
 
 // --- Upload & Restore Full Backup (.zip or .sqlite) ---

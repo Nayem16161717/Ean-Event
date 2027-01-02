@@ -15,6 +15,9 @@ import {
   Trash2,
   Upload,
   Cloud,
+  ShieldCheck,
+  History,
+  CheckCircle2,
 } from 'lucide-react';
 import { api, downloadProtectedFile, uploadBackupArchive } from '../lib/api';
 import { formatBytes, formatDateTime, t } from '../lib/i18n';
@@ -655,10 +658,24 @@ export function BackupView({
     configured: boolean;
     last_push_at: string | null;
     last_restore_at: string | null;
+    last_checksum?: string | null;
+    synced_uploads_count?: number;
     last_error: string | null;
     pushing: boolean;
   } | null>(null);
   const [pushingCloud, setPushingCloud] = useState(false);
+  const [cloudHistory, setCloudHistory] = useState<Array<{ filename: string; updated_at: string | null; size_bytes: number }>>([]);
+  const [historyRestoreTarget, setHistoryRestoreTarget] = useState<{ filename: string; updated_at: string | null; size_bytes: number } | null>(null);
+  const [restoringHistory, setRestoringHistory] = useState(false);
+  const [dbHealth, setDbHealth] = useState<{
+    ok: boolean;
+    result: string;
+    size_bytes: number;
+    user_count: number;
+    product_count: number;
+    checked_at: string;
+  } | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
 
   const onlineUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
@@ -670,17 +687,70 @@ export function BackupView({
           configured: boolean;
           last_push_at: string | null;
           last_restore_at: string | null;
+          last_checksum?: string | null;
+          synced_uploads_count?: number;
           last_error: string | null;
           pushing: boolean;
         }>('/backups/cloud-snapshot/status').catch(() => null),
       ]);
       setBackups(bRes.backups);
       setPendingCount(bRes.pending_unsynced_count);
-      if (cRes) setCloudSnap(cRes);
+      if (cRes) {
+        setCloudSnap(cRes);
+        if (cRes.configured) {
+          api<{ items: Array<{ filename: string; updated_at: string | null; size_bytes: number }> }>('/backups/cloud-history')
+            .then((hRes) => setCloudHistory(hRes.items || []))
+            .catch(() => {});
+        } else {
+          setCloudHistory([]);
+        }
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load backups.');
     }
   }, []);
+
+  async function handleCheckDbHealth() {
+    setCheckingHealth(true);
+    try {
+      const res = await api<{
+        ok: boolean;
+        result: string;
+        size_bytes: number;
+        user_count: number;
+        product_count: number;
+        checked_at: string;
+      }>('/backups/health');
+      setDbHealth(res);
+      if (res.ok) {
+        notify('success', `Database integrity verified: Healthy (${formatBytes(res.size_bytes)}, ${res.user_count} users, ${res.product_count} products).`);
+      } else {
+        notify('error', `Database integrity warning: ${res.result}`);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not verify database health.');
+    } finally {
+      setCheckingHealth(false);
+    }
+  }
+
+  async function handleRestoreCloudHistory() {
+    if (!historyRestoreTarget) return;
+    setRestoringHistory(true);
+    try {
+      const res = await api<{ ok: boolean; message: string }>('/backups/cloud-history/restore', {
+        method: 'POST',
+        body: JSON.stringify({ filename: historyRestoreTarget.filename }),
+      });
+      notify('success', res.message);
+      setHistoryRestoreTarget(null);
+      load();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Cloud history restore failed.');
+    } finally {
+      setRestoringHistory(false);
+    }
+  }
 
   async function handlePushCloudNow() {
     setPushingCloud(true);
@@ -691,6 +761,7 @@ export function BackupView({
       );
       if (res.status) setCloudSnap(res.status);
       notify('success', res.message);
+      load();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Cloud save failed.');
     } finally {
@@ -847,32 +918,70 @@ export function BackupView({
       </Surface>
 
       {/* Auto Cloud Persistence Across Redeploys & Feature Updates */}
-      <Surface className={`p-5 flex flex-wrap items-center justify-between gap-4 border-l-4 ${cloudSnap?.configured ? 'border-l-blue-600' : 'border-l-amber-500'}`}>
-        <div className="flex items-start gap-3">
-          <div className={`p-2 rounded shrink-0 ${cloudSnap?.configured ? 'bg-blue-50 text-blue-700' : 'bg-amber-50 text-amber-700'}`}>
-            <Cloud className="w-5 h-5" />
+      <Surface className={`p-5 space-y-4 border-l-4 ${cloudSnap?.configured ? 'border-l-blue-600' : 'border-l-amber-500'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className={`p-2 rounded shrink-0 ${cloudSnap?.configured ? 'bg-blue-50 text-blue-700' : 'bg-amber-50 text-amber-700'}`}>
+              <Cloud className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                {cloudSnap?.configured
+                  ? 'Auto Cloud Persistence: Connected (Zero Data Loss on Updates)'
+                  : 'Auto Cloud Persistence: Not Configured Yet'}
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
+                {cloudSnap?.configured
+                  ? `Database, uploaded invoices, and 30-day daily rollback copies are saved privately and restored automatically after every update or restart. Last saved: ${cloudSnap.last_push_at ? formatDateTime(cloudSnap.last_push_at) : 'Waiting for first save'}.`
+                  : 'To keep ALL old data (Admin, Users, Products, POs, Payments, Stock, and uploaded invoices) automatically across every Render update on the free plan, add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Render Environment Variables (free at supabase.com).'}
+              </p>
+              {cloudSnap?.last_error && (
+                <p className="text-xs text-rose-600 mt-1">Last notice: {cloudSnap.last_error}</p>
+              )}
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              {cloudSnap?.configured
-                ? 'Auto Cloud Persistence: Connected (Zero Data Loss on Updates)'
-                : 'Auto Cloud Persistence: Not Configured Yet'}
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
-              {cloudSnap?.configured
-                ? `Every change is automatically saved to private cloud storage and restored automatically after every software update or redeploy. Last saved: ${cloudSnap.last_push_at ? formatDateTime(cloudSnap.last_push_at) : 'Waiting for first save'}.`
-                : 'To keep ALL old data (Admin, Users, Products, POs, Payments, Stock) automatically across every Render update on the free plan, add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Render Environment Variables (free at supabase.com).'}
-            </p>
-            {cloudSnap?.last_error && (
-              <p className="text-xs text-rose-600 mt-1">Last notice: {cloudSnap.last_error}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={handleCheckDbHealth} disabled={checkingHealth}>
+              <ShieldCheck className="w-4 h-4" />
+              <span>{checkingHealth ? 'Checking…' : 'Verify DB Health'}</span>
+            </Button>
+            {cloudSnap?.configured && (
+              <Button variant="primary" size="sm" onClick={handlePushCloudNow} disabled={pushingCloud}>
+                <Cloud className="w-4 h-4" />
+                <span>{pushingCloud ? 'Saving…' : 'Save to Cloud Now'}</span>
+              </Button>
             )}
           </div>
         </div>
-        {cloudSnap?.configured && (
-          <Button variant="secondary" size="sm" onClick={handlePushCloudNow} disabled={pushingCloud}>
-            <Cloud className="w-4 h-4" />
-            <span>{pushingCloud ? 'Saving…' : 'Save to Cloud Now'}</span>
-          </Button>
+
+        {(cloudSnap?.configured || dbHealth) && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-slate-100 text-xs">
+            <div className="p-2.5 rounded bg-slate-50 border border-slate-200/70">
+              <div className="text-slate-500">Integrity Checksum</div>
+              <div className="mt-1 font-mono font-medium text-slate-800 flex items-center gap-1.5">
+                <CheckCircle2 className={`w-3.5 h-3.5 ${cloudSnap?.last_checksum ? 'text-emerald-600' : 'text-slate-400'}`} />
+                <span>{cloudSnap?.last_checksum ? `${cloudSnap.last_checksum.slice(0, 12)}…` : 'Ready on save'}</span>
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-slate-50 border border-slate-200/70">
+              <div className="text-slate-500">Synced Invoices &amp; Files</div>
+              <div className="mt-1 font-medium text-slate-800">
+                {cloudSnap?.configured ? `${cloudSnap.synced_uploads_count ?? 0} attachment(s)` : 'Local only'}
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-slate-50 border border-slate-200/70">
+              <div className="text-slate-500">Scheduled Auto-Backup</div>
+              <div className="mt-1 font-medium text-emerald-700">Active (14 snapshots kept)</div>
+            </div>
+            <div className="p-2.5 rounded bg-slate-50 border border-slate-200/70">
+              <div className="text-slate-500">Database Health</div>
+              <div className={`mt-1 font-medium ${dbHealth ? (dbHealth.ok ? 'text-emerald-700' : 'text-rose-600') : 'text-slate-700'}`}>
+                {dbHealth
+                  ? `${dbHealth.ok ? 'Healthy' : 'Check Needed'} · ${formatBytes(dbHealth.size_bytes)}`
+                  : 'Click Verify DB Health'}
+              </div>
+            </div>
+          </div>
         )}
       </Surface>
 
@@ -985,6 +1094,55 @@ export function BackupView({
         )}
       </Surface>
 
+      {cloudSnap?.configured && cloudHistory.length > 0 && (
+        <Surface className="overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex items-center gap-2.5">
+            <History className="w-4 h-4 text-blue-700" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Daily Cloud History (Last 30 Days)</h3>
+              <p className="text-xs text-slate-500">
+                Automatic daily recovery points stored safely in your private cloud vault.
+              </p>
+            </div>
+          </div>
+          <TableShell>
+            <thead>
+              <tr>
+                <Th>Snapshot Date File</Th>
+                <Th align="end">Size</Th>
+                <Th>Last Updated</Th>
+                {isSuperAdmin && <Th align="end">Action</Th>}
+              </tr>
+            </thead>
+            <tbody>
+              {cloudHistory.map((item) => (
+                <tr key={item.filename} className="hover:bg-slate-50">
+                  <Td className="font-mono text-xs">{item.filename}</Td>
+                  <Td align="end" className="font-mono text-xs">
+                    {item.size_bytes > 0 ? formatBytes(item.size_bytes) : '—'}
+                  </Td>
+                  <Td className="text-xs font-mono text-slate-500">
+                    {item.updated_at ? formatDateTime(item.updated_at) : '—'}
+                  </Td>
+                  {isSuperAdmin && (
+                    <Td align="end">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={restoringHistory}
+                        onClick={() => setHistoryRestoreTarget(item)}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Restore Day
+                      </Button>
+                    </Td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </TableShell>
+        </Surface>
+      )}
+
       <ConfirmDialog
         open={Boolean(restoreTarget)}
         title="Restore Database from Backup"
@@ -993,6 +1151,16 @@ export function BackupView({
         danger
         onConfirm={handleRestore}
         onClose={() => setRestoreTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(historyRestoreTarget)}
+        title="Restore from Daily Cloud History"
+        description={`Restore your database back to "${historyRestoreTarget?.filename}"? A local pre-restore safety backup will be saved first so you can undo if needed.`}
+        confirmLabel={restoringHistory ? 'Restoring…' : 'Restore This Day'}
+        danger
+        onConfirm={handleRestoreCloudHistory}
+        onClose={() => setHistoryRestoreTarget(null)}
       />
 
       <Modal
