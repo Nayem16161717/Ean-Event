@@ -178,6 +178,11 @@ export function AuthGate({
               {info}
             </div>
           )}
+          {info && (
+            <div className="mt-5 p-3 rounded-md border border-emerald-200 bg-emerald-50 text-xs text-emerald-800">
+              {info}
+            </div>
+          )}
 
           {needsSetup ? (
             <form onSubmit={handleSetup} className="mt-6 space-y-4">
